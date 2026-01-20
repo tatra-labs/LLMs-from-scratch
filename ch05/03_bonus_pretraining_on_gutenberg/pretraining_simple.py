@@ -15,8 +15,10 @@ import argparse
 import os
 from pathlib import Path
 import time
+from datetime import datetime
 import tiktoken
 import torch
+import re
 
 # For llms_from_scratch installation instructions, see:
 # https://github.com/rasbt/LLMs-from-scratch/tree/main/pkg
@@ -40,7 +42,7 @@ def create_dataloaders(text_data, train_ratio, batch_size, max_length, stride, n
         stride=stride,
         drop_last=True,
         shuffle=True,
-        num_workers=num_workers
+        num_workers=num_workers,
     )
     val_loader = create_dataloader_v1(
         text_data[split_idx:],
@@ -49,7 +51,7 @@ def create_dataloaders(text_data, train_ratio, batch_size, max_length, stride, n
         stride=stride,
         drop_last=False,
         shuffle=False,
-        num_workers=num_workers
+        num_workers=num_workers,
     )
     return train_loader, val_loader
 
@@ -72,16 +74,46 @@ def print_eta(start_time, book_start_time, index, total_files):
     total_h, total_m, total_s = convert_time(total_elapsed_time)
     eta_h, eta_m, eta_s = convert_time(eta)
 
-    print(f"Book processed {book_h}h {book_m}m {book_s}s"
-          f"\nTotal time elapsed {total_h}h {total_m}m {total_s}s"
-          f"\nETA for remaining books: {eta_h}h {eta_m}m {eta_s}s")
+    print(
+        f"Book processed {book_h}h {book_m}m {book_s}s"
+        f"\nTotal time elapsed {total_h}h {total_m}m {total_s}s"
+        f"\nETA for remaining books: {eta_h}h {eta_m}m {eta_s}s"
+    )
 
 
-def train_model_simple(model, optimizer, device, n_epochs,
-                       eval_freq, eval_iter, print_sample_iter, start_context,
-                       output_dir, save_ckpt_freq, tokenizer,
-                       batch_size=1024, train_ratio=0.90):
+def is_load_available(output_dir):
+    pattern = re.compile(r"^model_pg_(\d+)\.pth$")
+    checkpoints = []
 
+    for filename in os.listdir(output_dir):
+        match = pattern.match(filename)
+        if match:
+            step = int(match.group(1))
+            checkpoints.append((step, filename))
+
+    if not checkpoints:
+        return None
+
+    checkpoints.sort(key=lambda x: x[0])
+
+    return checkpoints[-1][1]
+
+
+def train_model_simple(
+    model,
+    optimizer,
+    device,
+    n_epochs,
+    eval_freq,
+    eval_iter,
+    print_sample_iter,
+    start_context,
+    output_dir,
+    save_ckpt_freq,
+    tokenizer,
+    batch_size=1024,
+    train_ratio=0.90,
+):
     train_losses, val_losses, track_tokens_seen = [], [], []
     tokens_seen = 0
     global_step = -1
@@ -89,7 +121,6 @@ def train_model_simple(model, optimizer, device, n_epochs,
 
     try:
         for epoch in range(n_epochs):
-
             # Iterate over the books in the training corpus
             for index, file_path in enumerate(all_files, 1):
                 book_start_time = time.time()
@@ -103,7 +134,7 @@ def train_model_simple(model, optimizer, device, n_epochs,
                     batch_size=batch_size,
                     max_length=GPT_CONFIG_124M["context_length"],
                     stride=GPT_CONFIG_124M["context_length"],
-                    num_workers=0
+                    num_workers=0,
                 )
                 print("Training ...")
                 model.train()
@@ -117,23 +148,29 @@ def train_model_simple(model, optimizer, device, n_epochs,
 
                     # Optional evaluation step
                     if global_step % eval_freq == 0:
-                        train_loss, val_loss = evaluate_model(
-                            model, train_loader, val_loader, device, eval_iter)
+                        train_loss, val_loss = evaluate_model(model, train_loader, val_loader, device, eval_iter)
                         train_losses.append(train_loss)
                         val_losses.append(val_loss)
                         track_tokens_seen.append(tokens_seen)
-                        print(f"Ep {epoch+1} (Step {global_step}): "
-                              f"Train loss {train_loss:.3f}, Val loss {val_loss:.3f}")
+                        print(f"Ep {epoch + 1} (Step {global_step}): Train loss {train_loss:.3f}, Val loss {val_loss:.3f}")
 
                     # Generate text passage
                     if global_step % print_sample_iter == 0:
-                        generate_and_print_sample(
-                            model, tokenizer, device, start_context
-                        )
+                        generate_and_print_sample(model, tokenizer, device, start_context)
 
                 if global_step % save_ckpt_freq:
                     file_name = output_dir / f"model_pg_{global_step}.pth"
-                    torch.save(model.state_dict(), file_name)
+                    checkpoint = {
+                        "model": model.state_dict(),
+                        "epoch": epoch,
+                        "index": index,
+                        "tokens_seen": tokens_seen,
+                        "global_step": global_step,
+                        "train_losses": train_losses,
+                        "val_losses": val_losses,
+                        "track_tokens_seen": track_tokens_seen,
+                    }
+                    torch.save(checkpoint, file_name)
                     print(f"Saved {file_name}")
 
                 print_eta(start_time, book_start_time, index, total_files)
@@ -146,51 +183,130 @@ def train_model_simple(model, optimizer, device, n_epochs,
     return train_losses, val_losses, track_tokens_seen
 
 
-if __name__ == "__main__":
+def train_model_from_checkpoint(
+    checkpoint_path,
+    model,
+    optimizer,
+    device,
+    n_epochs,
+    eval_freq,
+    eval_iter,
+    print_sample_iter,
+    start_context,
+    output_dir,
+    save_ckpt_freq,
+    tokenizer,
+    batch_size=1024,
+    train_ratio=0.90,
+):
+    load_checkpoint = torch.load(checkpoint_path)
 
+    model = model.load_state_dict(load_checkpoint["model"])
+    start_time = datetime.strptime(load_checkpoint["start_time"], "%Y-%m-%d %H:%M:%S").timestamp()
+    current_epoch = load_checkpoint["epoch"]
+    current_index = load_checkpoint["index"]
+    tokens_seen = load_checkpoint["tokens_seen"]
+    global_step = load_checkpoint["global_step"]
+    train_losses = load_checkpoint["train_losses"]
+    val_losses = load_checkpoint["val_losses"]
+    track_tokens_seen = load_checkpoint["track_tokens_seen"]
+
+    try:
+        for epoch in range(n_epochs)[current_epoch]:
+            for index, file_path in enumerate(all_files[current_index - 1 :], current_index):
+                book_start_time = time.time()
+                text_data = read_text_file(file_path) + " <|endoftext|> "
+                print(f"Tokenizing file {index} of {total_files}: {file_path}")
+
+                # Initialize the new data loaders for each book
+                train_loader, val_loader = create_dataloaders(
+                    text_data,
+                    train_ratio=train_ratio,
+                    batch_size=batch_size,
+                    max_length=GPT_CONFIG_124M["context_length"],
+                    stride=GPT_CONFIG_124M["context_length"],
+                    num_workers=0,
+                )
+                print("Training...")
+                model.train()
+                for input_batch, target_batch in train_loader:
+                    optimizer.zero_grad()
+                    loss = calc_loss_batch(input_batch, target_batch, model, device)
+                    loss.backward()
+                    optimizer.step()
+                    tokens_seen += input_batch.numel()
+                    global_step += 1
+
+                    # Optional evaluation step
+                    if global_step % eval_freq == 0:
+                        train_loss, val_loss = evaluate_model(model, train_loader, val_loader, device, eval_iter)
+                        train_losses.append(train_loss)
+                        val_losses.append(val_loss)
+                        track_tokens_seen.append(tokens_seen)
+                        print(f"Ep {epoch + 1} (Step {global_step}): Train loss {train_loss:.3f}, Val loss {val_loss:.3f}")
+
+                    if global_step % print_sample_iter == 0:
+                        generate_and_print_sample(model, tokenizer, device, start_context)
+
+                if global_step % save_ckpt_freq:
+                    file_name = output_dir / f"model_pg_{global_step}.pth"
+                    checkpoint = {
+                        "model": model.state_dict(),
+                        "start_time": datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M:%S"),
+                        "epoch": epoch,
+                        "index": index,
+                        "tokens_seen": tokens_seen,
+                        "global_step": global_step,
+                        "train_losses": train_losses,
+                        "val_losses": val_losses,
+                        "track_tokens_seen": track_tokens_seen,
+                    }
+                    torch.save(checkpoint, file_name)
+                    print(f"Saved {file_name}")
+
+                print_eta(start_time, book_start_time, index, total_files)
+
+    except KeyboardInterrupt:
+        print("Sorry, the process was interrupted")
+
+    return train_losses, val_losses, track_tokens_seen
+
+
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GPT Model Training Configuration")
 
-    parser.add_argument("--data_dir", type=str, default="gutenberg/data",
-                        help="Directory containing the training data")
-    parser.add_argument("--output_dir", type=str, default="model_checkpoints",
-                        help="Directory where the model checkpoints will be saved")
-    parser.add_argument("--n_epochs", type=int, default=1,
-                        help="Number of epochs to train the model")
-    parser.add_argument("--print_sample_iter", type=int, default=1000,
-                        help="Iterations between printing sample outputs")
-    parser.add_argument("--eval_freq", type=int, default=100,
-                        help="Frequency of evaluations during training")
-    parser.add_argument("--save_ckpt_freq", type=int, default=100_000,
-                        help="Frequency of saving model checkpoints during training")
-    parser.add_argument("--lr", type=float, default=5e-4,
-                        help="Learning rate for the optimizer")
-    parser.add_argument("--batch_size", type=int, default=4,
-                        help="Batch size for training")
-    parser.add_argument("--debug", type=bool, default=False,
-                        help="Uses a very small model for debugging purposes")
+    parser.add_argument("--data_dir", type=str, default="gutenberg/data", help="Directory containing the training data")
+    parser.add_argument("--output_dir", type=str, default="model_checkpoints", help="Directory where the model checkpoints will be saved")
+    parser.add_argument("--n_epochs", type=int, default=1, help="Number of epochs to train the model")
+    parser.add_argument("--print_sample_iter", type=int, default=1000, help="Iterations between printing sample outputs")
+    parser.add_argument("--eval_freq", type=int, default=100, help="Frequency of evaluations during training")
+    parser.add_argument("--save_ckpt_freq", type=int, default=100_000, help="Frequency of saving model checkpoints during training")
+    parser.add_argument("--lr", type=float, default=5e-4, help="Learning rate for the optimizer")
+    parser.add_argument("--batch_size", type=int, default=4, help="Batch size for training")
+    parser.add_argument("--debug", type=bool, default=False, help="Uses a very small model for debugging purposes")
 
     args = parser.parse_args()
 
     if args.debug:
         GPT_CONFIG_124M = {
-            "vocab_size": 50257,     # Vocabulary size
-            "context_length": 10,    # Context length
-            "emb_dim": 12,           # Embedding dimension
-            "n_heads": 2,            # Number of attention heads
-            "n_layers": 2,           # Number of layers
-            "drop_rate": 0.0,        # Dropout rate, deactivated via 0.0 as dropout in LLMs is not recommended anymore
-            "qkv_bias": False        # Query-key-value bias
+            "vocab_size": 50257,  # Vocabulary size
+            "context_length": 10,  # Context length
+            "emb_dim": 12,  # Embedding dimension
+            "n_heads": 2,  # Number of attention heads
+            "n_layers": 2,  # Number of layers
+            "drop_rate": 0.0,  # Dropout rate, deactivated via 0.0 as dropout in LLMs is not recommended anymore
+            "qkv_bias": False,  # Query-key-value bias
         }
 
     else:
         GPT_CONFIG_124M = {
-            "vocab_size": 50257,     # Vocabulary size
+            "vocab_size": 50257,  # Vocabulary size
             "context_length": 1024,  # Context length
-            "emb_dim": 768,          # Embedding dimension
-            "n_heads": 12,           # Number of attention heads
-            "n_layers": 12,          # Number of layers
-            "drop_rate": 0.1,        # Dropout rate
-            "qkv_bias": False        # Query-key-value bias
+            "emb_dim": 768,  # Embedding dimension
+            "n_heads": 12,  # Number of attention heads
+            "n_layers": 12,  # Number of layers
+            "drop_rate": 0.1,  # Dropout rate
+            "qkv_bias": False,  # Query-key-value bias
         }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -201,31 +317,49 @@ if __name__ == "__main__":
     tokenizer = tiktoken.get_encoding("gpt2")
 
     data_dir = args.data_dir
-    all_files = [os.path.join(path, name) for path, subdirs, files
-                 in os.walk(data_dir) for name in files if name.endswith((".txt"))]
+    all_files = [os.path.join(path, name) for path, subdirs, files in os.walk(data_dir) for name in files if name.endswith((".txt"))]
     total_files = len(all_files)
 
     if total_files == 0:
-        print("No training text files found. Make sure you "
-              "selected the correct input directory")
+        print("No training text files found. Make sure you selected the correct input directory")
         quit()
     print("Total files:", total_files)
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    train_losses, val_losses, tokens_seen = train_model_simple(
-        model, optimizer, device,
-        batch_size=args.batch_size,
-        n_epochs=args.n_epochs,
-        eval_freq=args.eval_freq,
-        eval_iter=1,
-        print_sample_iter=args.print_sample_iter,
-        output_dir=output_dir,
-        save_ckpt_freq=args.save_ckpt_freq,
-        start_context="Every effort moves you",
-        tokenizer=tokenizer
-    )
+    checkpoint_path = is_load_available(output_dir)
+    if checkpoint_path:
+        train_losses, val_losses, tokens_seen = train_model_from_checkpoint(
+            checkpoint_path,
+            model,
+            optimizer,
+            device,
+            batch_size=args.batch_size,
+            n_epochs=args.n_epochs,
+            eval_freq=args.eval_freq,
+            eval_iter=1,
+            print_sample_iter=args.print_sample_iter,
+            output_dir=output_dir,
+            save_ckpt_freq=args.save_ckpt_freq,
+            start_context="Every effort moves you",
+            tokenizer=tokenizer,
+        )
+    else:
+        train_losses, val_losses, tokens_seen = train_model_simple(
+            model,
+            optimizer,
+            device,
+            batch_size=args.batch_size,
+            n_epochs=args.n_epochs,
+            eval_freq=args.eval_freq,
+            eval_iter=1,
+            print_sample_iter=args.print_sample_iter,
+            output_dir=output_dir,
+            save_ckpt_freq=args.save_ckpt_freq,
+            start_context="Every effort moves you",
+            tokenizer=tokenizer,
+        )
 
     epochs_tensor = torch.linspace(0, args.n_epochs, len(train_losses))
     plot_losses(epochs_tensor, tokens_seen, train_losses, val_losses)
